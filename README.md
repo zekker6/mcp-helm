@@ -84,7 +84,7 @@ tar axvf mcp-helm_Linux_x86_64.tar.gz
 Mise ([mise-en-place](https://mise.jdx.dev/)) is a development environment setup tool.
 
 ```bash
-mise i ubi:zekker6/mcp-helm@latest
+mise i github:zekker6/mcp-helm@latest
 ```
 
 ### Install with Go
