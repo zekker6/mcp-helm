@@ -98,11 +98,10 @@ func (t *budgetTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // httpDownloadGetter is used only by this client's repository downloads. Its
 // configuration comes from clientOptions rather than Helm's opaque getter options.
 type httpDownloadGetter struct {
-	ctx     context.Context
-	client  *http.Client
-	baseURL *url.URL
-	options *clientOptions
-	limit   int64
+	ctx        context.Context
+	client     *http.Client
+	credential *repositoryCredential
+	limit      int64
 }
 
 func (c *HelmClient) newHTTPGetter(ctx context.Context, baseURL string, limit int64) (getter.Getter, error) {
@@ -138,14 +137,27 @@ func (c *HelmClient) newHTTPGetter(ctx context.Context, baseURL string, limit in
 		}
 		transport.TLSClientConfig.RootCAs = pool
 	}
-	if opts.certFile != "" && opts.keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(opts.certFile, opts.keyFile)
+	client := &http.Client{Transport: transport, Timeout: getter.DefaultHTTPTimeout * time.Second}
+	credential := opts.repositoryCredentialFor(base)
+	if credential != nil && credential.certFile != "" {
+		cert, err := tls.LoadX509KeyPair(credential.certFile, credential.keyFile)
 		if err != nil {
 			return nil, err
 		}
-		transport.TLSClientConfig.Certificates = []tls.Certificate{cert}
+		mtls := transport.Clone()
+		mtls.TLSClientConfig.Certificates = []tls.Certificate{cert}
+		if proxyFor := mtls.Proxy; proxyFor != nil {
+			mtls.Proxy = func(req *http.Request) (*url.URL, error) {
+				proxy, err := proxyFor(req)
+				// Go also uses TLSClientConfig to establish TLS to an HTTPS proxy.
+				if err == nil && proxy != nil && proxy.Scheme == "https" {
+					return nil, fmt.Errorf("HTTPS proxies are not supported with repository client certificates")
+				}
+				return proxy, err
+			}
+		}
+		client.Transport = clientCertificateTransport{plain: transport, mtls: mtls, origin: credential.origin}
 	}
-	client := &http.Client{Transport: transport, Timeout: getter.DefaultHTTPTimeout * time.Second}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return fmt.Errorf("stopped after 10 redirects")
@@ -153,18 +165,35 @@ func (c *HelmClient) newHTTPGetter(ctx context.Context, baseURL string, limit in
 		// Go forwards Basic Auth to the same hostname even when the scheme or
 		// port changes. Scope every hop to the original repository origin.
 		req.Header.Del("Authorization")
-		setHTTPRepositoryAuth(req, base, opts)
+		setHTTPRepositoryAuth(req, credential)
 		return nil
 	}
 	return &retryGetter{Getter: &httpDownloadGetter{
-		ctx: ctx, client: client, baseURL: base, options: opts, limit: limit,
+		ctx: ctx, client: client, credential: credential, limit: limit,
 	}, ctx: ctx}, nil
 }
 
-func setHTTPRepositoryAuth(req *http.Request, base *url.URL, opts *clientOptions) {
-	if opts.username != "" && opts.password != "" &&
-		(opts.passCredentialsAll || (req.URL.Scheme == base.Scheme && req.URL.Host == base.Host)) {
-		req.SetBasicAuth(opts.username, opts.password)
+type clientCertificateTransport struct {
+	plain  *http.Transport
+	mtls   *http.Transport
+	origin credentialOrigin
+}
+
+func (t clientCertificateTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if originOf(req.URL) == t.origin {
+		return t.mtls.RoundTrip(req)
+	}
+	return t.plain.RoundTrip(req)
+}
+
+func (t clientCertificateTransport) CloseIdleConnections() {
+	t.plain.CloseIdleConnections()
+	t.mtls.CloseIdleConnections()
+}
+
+func setHTTPRepositoryAuth(req *http.Request, credential *repositoryCredential) {
+	if credential != nil && credential.username != "" && originOf(req.URL) == credential.origin {
+		req.SetBasicAuth(credential.username, credential.password)
 	}
 }
 
@@ -176,7 +205,7 @@ func (g *httpDownloadGetter) Get(href string, _ ...getter.Option) (result *bytes
 	}
 	req.Header.Set("User-Agent", "mcp-helm")
 	req.Header.Set("Accept", "application/gzip,application/octet-stream")
-	setHTTPRepositoryAuth(req, g.baseURL, g.options)
+	setHTTPRepositoryAuth(req, g.credential)
 	resp, err := g.client.Do(req)
 	if err != nil {
 		return nil, err

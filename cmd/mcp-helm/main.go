@@ -52,14 +52,6 @@ const unroutedSpanName = "HTTP"
 // reach the collector through the log bridge like any other.
 const telemetryFieldNamespace = telemetry.Namespace + "telemetry."
 
-func readPasswordFile(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("failed to read password file: %w", err)
-	}
-	return strings.TrimSpace(string(data)), nil
-}
-
 var (
 	version = "dev"
 	commit  = "none"
@@ -72,22 +64,19 @@ var (
 	heartbeatInterval    = flag.Duration("httpHeartbeatInterval", 30*time.Second, "Interval for sending heartbeat messages in seconds. Only used when -mode=http")
 	sseKeepAliveInterval = flag.Duration("sseKeepAliveInterval", 30*time.Second, "Interval for sending keep-alive messages in seconds. Only used when -mode=sse")
 
-	repoUsername     = flag.String("username", "", "Username for authentication (OCI registries and HTTP repositories)")
-	repoPasswordFile = flag.String("password-file", "", "Path to file containing password for authentication (OCI registries and HTTP repositories)")
+	repositoryConfig = flag.String("repository-config", "", "Path to a Helm repositories.yaml with credentials for each HTTP(S) repository URL")
 
 	registryCredentials = flag.String("registry-credentials", "", "Path to registry credentials file (e.g., Docker config.json)")
 	registryPlainHTTP   = flag.Bool("registry-plain-http", false, "Use plain HTTP for OCI registry connections (insecure)")
 
-	tlsCertFile           = flag.String("tls-cert", "", "Path to TLS client certificate file for HTTP repositories")
-	tlsKeyFile            = flag.String("tls-key", "", "Path to TLS client key file for HTTP repositories")
 	tlsCAFile             = flag.String("tls-ca", "", "Path to CA certificate file for verifying HTTP repository servers")
 	tlsInsecureSkipVerify = flag.Bool("tls-insecure-skip-verify", false, "Skip TLS certificate verification for HTTP repositories (insecure)")
-	passCredentialsAll    = flag.Bool("pass-credentials-all", false, "Pass HTTP repository credentials to all chart URLs and redirect origins (insecure)")
 
 	repoIndexMaxAge = flag.Duration("repo-index-max-age", helm_client.DefaultRepoIndexMaxAge, "How long to reuse a downloaded HTTP repository index before downloading it again. 0 downloads it on every request")
 )
 
 func main() {
+	registerRemovedCredentialFlags(flag.CommandLine)
 	flag.Parse()
 
 	logger.Init()
@@ -503,31 +492,21 @@ func otelServerName(listenAddr string) string {
 	return listenAddr
 }
 
-// validateHelmAuthFlags rejects the credential flag pairs that are only
-// meaningful together.
-func validateHelmAuthFlags(username, passwordFile, tlsCert, tlsKey string) error {
-	if (username != "") != (passwordFile != "") {
-		if username != "" {
-			return errors.New("both -username and -password-file must be provided together (missing -password-file)")
+// registerRemovedCredentialFlags keeps the removed credential flags defined, so
+// a deployment that still sets one fails with a pointer to -repository-config.
+func registerRemovedCredentialFlags(fs *flag.FlagSet) {
+	removed := func(name string) func(string) error {
+		return func(string) error {
+			return fmt.Errorf("-%s was removed; bind credentials to repository URLs with -repository-config", name)
 		}
-		return errors.New("both -username and -password-file must be provided together (missing -username)")
 	}
-
-	if (tlsCert != "") != (tlsKey != "") {
-		if tlsCert != "" {
-			return errors.New("both -tls-cert and -tls-key must be provided together (missing -tls-key)")
-		}
-		return errors.New("both -tls-cert and -tls-key must be provided together (missing -tls-cert)")
+	for _, name := range []string{"username", "password-file", "tls-cert", "tls-key"} {
+		fs.Func(name, "Removed: use -repository-config", removed(name))
 	}
-
-	return nil
+	fs.BoolFunc("pass-credentials-all", "Removed: use -repository-config", removed("pass-credentials-all"))
 }
 
 func newHelmClient() (*helm_client.HelmClient, error) {
-	if err := validateHelmAuthFlags(*repoUsername, *repoPasswordFile, *tlsCertFile, *tlsKeyFile); err != nil {
-		return nil, err
-	}
-
 	var clientOpts []helm_client.ClientOption
 
 	if *repoIndexMaxAge < 0 {
@@ -535,12 +514,12 @@ func newHelmClient() (*helm_client.HelmClient, error) {
 	}
 	clientOpts = append(clientOpts, helm_client.WithRepoIndexMaxAge(*repoIndexMaxAge))
 
-	if *repoUsername != "" && *repoPasswordFile != "" {
-		password, err := readPasswordFile(*repoPasswordFile)
+	if *repositoryConfig != "" {
+		creds, err := helm_client.LoadRepositoryConfig(*repositoryConfig)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to load -repository-config: %w", err)
 		}
-		clientOpts = append(clientOpts, helm_client.WithBasicAuth(*repoUsername, password))
+		clientOpts = append(clientOpts, helm_client.WithRepositoryCredentials(creds...))
 	}
 
 	if *registryCredentials != "" {
@@ -550,17 +529,11 @@ func newHelmClient() (*helm_client.HelmClient, error) {
 		clientOpts = append(clientOpts, helm_client.WithPlainHTTP(true))
 	}
 
-	if *tlsCertFile != "" && *tlsKeyFile != "" {
-		clientOpts = append(clientOpts, helm_client.WithTLSClientConfig(*tlsCertFile, *tlsKeyFile))
-	}
 	if *tlsCAFile != "" {
 		clientOpts = append(clientOpts, helm_client.WithCAFile(*tlsCAFile))
 	}
 	if *tlsInsecureSkipVerify {
 		clientOpts = append(clientOpts, helm_client.WithInsecureSkipTLSVerify(true))
-	}
-	if *passCredentialsAll {
-		clientOpts = append(clientOpts, helm_client.WithPassCredentialsAll(true))
 	}
 
 	helmClient, err := helm_client.NewClient(clientOpts...)

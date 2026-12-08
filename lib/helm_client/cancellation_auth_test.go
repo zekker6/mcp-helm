@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"helm.sh/helm/v4/pkg/getter"
-	"helm.sh/helm/v4/pkg/registry"
-	"oras.land/oras-go/v2/registry/remote/auth"
 )
 
 type retryStatusGetter struct {
@@ -51,44 +49,6 @@ func TestHTTPBackoffStopsOnCancellation(t *testing.T) {
 	}
 	if hits := status.hits.Load(); hits != 1 {
 		t.Errorf("requests after cancellation = %d, want 1", hits)
-	}
-}
-
-type blockingCredentialStore struct {
-	started chan struct{}
-}
-
-func (s *blockingCredentialStore) Get(ctx context.Context, _ string) (auth.Credential, error) {
-	close(s.started)
-	<-ctx.Done()
-	return auth.EmptyCredential, ctx.Err()
-}
-func (s *blockingCredentialStore) Put(context.Context, string, auth.Credential) error { return nil }
-func (s *blockingCredentialStore) Delete(context.Context, string) error               { return nil }
-
-func TestCanceledOCIRoutingDoesNotCacheFallback(t *testing.T) {
-	client := newTestClient(t)
-	store := &blockingCredentialStore{started: make(chan struct{})}
-	client.credStore = store
-	client.registryClientCreds = client.registryClient
-	client.routeCache = make(map[string]*registry.Client)
-	client.options.credentialsFile = writeDockerConfig(t, "registry.example.com")
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		_, err := client.ListChartVersions(ctx, "oci://registry.example.com/charts/test-chart", "")
-		done <- err
-	}()
-	<-store.started
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Errorf("credential routing error = %v, want context.Canceled", err)
-	}
-	client.routeMu.Lock()
-	count := len(client.routeCache)
-	client.routeMu.Unlock()
-	if count != 0 {
-		t.Errorf("cached %d routes after canceled credential lookup", count)
 	}
 }
 

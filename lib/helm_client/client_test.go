@@ -358,14 +358,14 @@ func TestGetChartValuesOCI(t *testing.T) {
 func TestClientOptions(t *testing.T) {
 	client, err := NewClient(
 		WithPlainHTTP(true),
-		WithBasicAuth("user", "pass"),
+		WithRepositoryCredentials(RepositoryCredential{URL: "https://charts.example.com", Username: "user", Password: "pass"}),
 	)
 	if err != nil {
 		t.Fatalf("NewClient() with options error = %v", err)
 	}
 	if client == nil {
 		t.Fatal("NewClient() with options returned nil")
-	} else if client.registryClient == nil {
-		t.Fatal("client.registryClient is nil")
+	} else if !client.options.plainHTTP || len(client.options.repositoryCredentials) != 1 {
+		t.Fatal("NewClient() did not apply the options")
 	}
 }

@@ -3,7 +3,6 @@ package helm_client
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
-	"go.uber.org/zap"
 	"helm.sh/helm/v4/pkg/chart/loader"
 	chartv2 "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/cli"
@@ -26,7 +24,6 @@ import (
 	"oras.land/oras-go/v2/registry/remote/credentials"
 
 	"github.com/zekker6/mcp-helm/lib/helm_parser"
-	"github.com/zekker6/mcp-helm/lib/logger"
 )
 
 var tmpDir = "/tmp/helm_cache"
@@ -45,16 +42,13 @@ type clientOptions struct {
 	credentialsFile string
 	plainHTTP       bool
 
-	// Shared auth options (used for both OCI and HTTP repos)
-	username string
-	password string
+	// HTTP repository credentials, each bound to a repository URL
+	credentialInputs      []RepositoryCredential
+	repositoryCredentials []repositoryCredential
 
 	// HTTP repository TLS options
-	certFile              string
-	keyFile               string
 	caFile                string
 	insecureSkipTLSVerify bool
-	passCredentialsAll    bool
 
 	// HTTP repository index cache
 	repoIndexMaxAge  time.Duration
@@ -72,27 +66,10 @@ func WithCredentialsFile(path string) ClientOption {
 	}
 }
 
-// WithBasicAuth sets username/password for authentication.
-// Works for both OCI registries and HTTP repositories.
-func WithBasicAuth(username, password string) ClientOption {
-	return func(o *clientOptions) {
-		o.username = username
-		o.password = password
-	}
-}
-
 // WithPlainHTTP enables plain HTTP (no TLS) for OCI registry connections.
 func WithPlainHTTP(enabled bool) ClientOption {
 	return func(o *clientOptions) {
 		o.plainHTTP = enabled
-	}
-}
-
-// WithTLSClientConfig sets client certificate and key for mTLS authentication with HTTP repositories.
-func WithTLSClientConfig(certFile, keyFile string) ClientOption {
-	return func(o *clientOptions) {
-		o.certFile = certFile
-		o.keyFile = keyFile
 	}
 }
 
@@ -107,13 +84,6 @@ func WithCAFile(caFile string) ClientOption {
 func WithInsecureSkipTLSVerify(skip bool) ClientOption {
 	return func(o *clientOptions) {
 		o.insecureSkipTLSVerify = skip
-	}
-}
-
-// WithPassCredentialsAll sends HTTP repository credentials to every chart URL and redirect origin.
-func WithPassCredentialsAll(pass bool) ClientOption {
-	return func(o *clientOptions) {
-		o.passCredentialsAll = pass
 	}
 }
 
@@ -135,23 +105,6 @@ type cachedRepo struct {
 type HelmClient struct {
 	settings *cli.EnvSettings
 
-	// registryClient is the default OCI registry client. When basic auth is
-	// configured (and no explicit credentials file resolves a credential for
-	// the target host) it carries those static credentials.
-	registryClient *registry.Client
-	// registryClientCreds is non-nil only when both basic auth and an explicit
-	// credentials file are configured. It is used for OCI hosts the credentials
-	// file resolves a credential for, so docker-config lookups take precedence
-	// over static basic auth.
-	registryClientCreds *registry.Client
-	// credStore resolves credentials from the explicit credentials file using
-	// the same store and semantics as the OCI registry client. Non-nil only in
-	// the combined basic-auth + credentials-file mode; used to route per host.
-	credStore credentials.Store
-
-	routeMu    sync.Mutex
-	routeCache map[string]*registry.Client
-
 	options *clientOptions
 
 	reposMu sync.Mutex
@@ -163,15 +116,9 @@ type HelmClient struct {
 // limit environment variables are read once per client, before applying opts.
 // Invalid resource limits return an error without contacting a repository.
 //
-// Authentication for OCI registries can be configured via:
-//   - WithCredentialsFile: path to a Docker-style credentials file (per-host lookup)
-//   - WithBasicAuth: static username/password
-//
-// When both are provided, OCI requests are routed per host: registries the
-// credentials file resolves a credential for use the credentials-file client,
-// and every other registry falls back to the static basic-auth client. HTTP
-// repositories always use the basic-auth credentials (scoped per repository in
-// getRepo).
+// OCI registries use WithCredentialsFile, or Helm's default registry
+// configuration, with a fallback to the Docker configuration. HTTP repositories
+// use WithRepositoryCredentials.
 func NewClient(opts ...ClientOption) (*HelmClient, error) {
 	options := defaultClientOptions()
 	if err := options.loadLimitEnv(detectCacheSizing); err != nil {
@@ -180,77 +127,16 @@ func NewClient(opts ...ClientOption) (*HelmClient, error) {
 	for _, opt := range opts {
 		opt(options)
 	}
+	if err := options.validateRepositoryCredentials(); err != nil {
+		return nil, err
+	}
 
 	settings := cli.New()
 	settings.RegistryConfig = path.Join(tmpDir, "helm-registry.conf")
-
-	hasBasicAuth := options.username != "" && options.password != ""
-	hasCredsFile := options.credentialsFile != ""
-
-	client := &HelmClient{
-		settings: settings,
-		options:  options,
-	}
-
-	if hasBasicAuth && hasCredsFile {
-		// Both auth methods configured: route OCI requests per host. A host is
-		// resolved against the credentials file using the same store the
-		// registry client uses; if the file yields a credential the
-		// credentials-file client is used, otherwise the request falls back to
-		// the static basic-auth client.
-		credStore, err := newCredStore(options.credentialsFile)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load registry credentials file %q: %w", options.credentialsFile, err)
-		}
-
-		credsClient, err := client.newRegistryClient(options.credentialsFile, false, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create OCI registry client (credentials file): %w", err)
-		}
-
-		basicClient, err := client.newRegistryClient(settings.RegistryConfig, true, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create OCI registry client (basic auth): %w", err)
-		}
-
-		client.registryClient = basicClient
-		client.registryClientCreds = credsClient
-		client.credStore = credStore
-		client.routeCache = make(map[string]*registry.Client)
-
-		// Credentials resolved through an external credential store/helper can
-		// only be detected at runtime by invoking that helper. Warn so the
-		// silent fallback to basic auth is visible if the helper is unavailable.
-		if store, helpers := externalCredHelpers(options.credentialsFile); store != "" || len(helpers) > 0 {
-			logger.Warn("registry credentials file relies on external credential helpers; affected OCI registries require the helper binary at runtime, otherwise they fall back to -username/-password basic auth",
-				zap.String("credentialsFile", options.credentialsFile),
-				zap.String("credsStore", store),
-				zap.Strings("credHelpers", helpers),
-			)
-		}
-
-		return client, nil
-	}
-
-	// Single client: explicit credentials file if provided, otherwise the
-	// default registry config, optionally augmented with static basic auth.
-	credsFile := settings.RegistryConfig
-	if hasCredsFile {
-		credsFile = options.credentialsFile
-	}
-	regClient, err := client.newRegistryClient(credsFile, hasBasicAuth, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create registry client: %w", err)
-	}
-	client.registryClient = regClient
-
-	return client, nil
+	return &HelmClient{settings: settings, options: options}, nil
 }
 
-func (c *HelmClient) newRegistryClient(credsFile string, basicAuth bool, httpClient *http.Client, extra ...registry.ClientOption) (*registry.Client, error) {
-	if httpClient == nil {
-		httpClient, _ = newRegistryHTTPClient(context.Background(), nil)
-	}
+func (c *HelmClient) newRegistryClient(credsFile string, httpClient *http.Client, extra ...registry.ClientOption) (*registry.Client, error) {
 	opts := []registry.ClientOption{
 		registry.ClientOptEnableCache(true),
 		registry.ClientOptHTTPClient(httpClient),
@@ -259,54 +145,7 @@ func (c *HelmClient) newRegistryClient(credsFile string, basicAuth bool, httpCli
 	if c.options.plainHTTP {
 		opts = append(opts, registry.ClientOptPlainHTTP())
 	}
-	if basicAuth {
-		opts = append(opts, registry.ClientOptBasicAuth(c.options.username, c.options.password))
-	}
 	return registry.NewClient(append(opts, extra...)...)
-}
-
-// registryClientFor returns the OCI registry client to use for repoURL. When
-// both basic auth and an explicit credentials file are configured, a host that
-// resolves to a credential in the credentials file uses the credentials-file
-// client; everything else uses the basic-auth client. The resolution mirrors
-// the registry client's own credential lookup (oras-go store + Docker Hub key
-// mapping), so the routing decision matches what the chosen client will use.
-func (c *HelmClient) registryClientFor(ctx context.Context, repoURL string) *registry.Client {
-	if ctx.Err() != nil || c.credStore == nil {
-		return c.registryClient
-	}
-
-	host := ociRegistryHost(repoURL)
-
-	c.routeMu.Lock()
-	cl, ok := c.routeCache[host]
-	c.routeMu.Unlock()
-	if ok {
-		return cl
-	}
-
-	// Resolve outside the lock: for a credsStore/credHelpers config this execs
-	// an external helper binary, which must not block routing for other hosts.
-	// A concurrent first lookup of the same host may resolve twice, but the
-	// result is deterministic, so caching either is safe.
-	cl = c.registryClient
-	// Same key derivation helm's registry client uses for credential lookup.
-	key := credentials.ServerAddressFromHostname(credentials.ServerAddressFromRegistry(host))
-	if cred, err := c.credStore.Get(ctx, key); err == nil && cred != auth.EmptyCredential {
-		cl = c.registryClientCreds
-	}
-	if ctx.Err() != nil {
-		return c.registryClient
-	}
-
-	c.routeMu.Lock()
-	if ctx.Err() != nil {
-		c.routeMu.Unlock()
-		return c.registryClient
-	}
-	c.routeCache[host] = cl
-	c.routeMu.Unlock()
-	return cl
 }
 
 // ociTags lists the tags of an OCI chart reference. Both callers wrap the same
@@ -317,7 +156,7 @@ func (c *HelmClient) ociTags(ctx context.Context, repoURL, ref string) (tags []s
 	ctx, cancel := context.WithTimeout(ctx, repositoryIOTimeout)
 	defer cancel()
 
-	client, closeIdle, err := c.newOperationRegistryClient(ctx, repoURL, nil)
+	client, closeIdle, err := c.newOperationRegistryClient(ctx, ref, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +175,7 @@ func (c *HelmClient) ociPull(ctx context.Context, repoURL, ref string) (result *
 	ctx, cancel := context.WithTimeout(ctx, repositoryIOTimeout)
 	defer cancel()
 
-	client, closeIdle, err := c.newOperationRegistryClient(ctx, repoURL, newByteBudget(c.options.ociMaxBytes))
+	client, closeIdle, err := c.newOperationRegistryClient(ctx, ref, newByteBudget(c.options.ociMaxBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -350,29 +189,25 @@ func (c *HelmClient) ociPull(ctx context.Context, repoURL, ref string) (result *
 
 // Each OCI operation needs its own transport because Helm creates background
 // contexts internally. A shared transport cannot carry concurrent callers' deadlines.
-func (c *HelmClient) newOperationRegistryClient(ctx context.Context, repoURL string, budget *byteBudget) (*registry.Client, func(), error) {
+func (c *HelmClient) newOperationRegistryClient(ctx context.Context, ref string, budget *byteBudget) (*registry.Client, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	selected := c.registryClientFor(ctx, repoURL)
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-
 	credsFile := c.settings.RegistryConfig
-	basicAuth := c.options.username != "" && c.options.password != ""
-	if c.options.credentialsFile != "" && (c.credStore == nil || selected == c.registryClientCreds) {
+	if c.options.credentialsFile != "" {
 		credsFile = c.options.credentialsFile
-		if c.credStore != nil {
-			basicAuth = false
-		}
 	}
 	httpClient, closeIdle := newRegistryHTTPClient(ctx, budget)
 	authorizer := auth.Client{Client: httpClient, Cache: auth.NewCache()}
 	authorizer.SetUserAgent("mcp-helm")
-	if basicAuth {
-		authorizer.Credential = func(_ context.Context, _ string) (auth.Credential, error) {
-			return auth.Credential{Username: c.options.username, Password: c.options.password}, ctx.Err()
+	if static := c.options.ociCredentialFor(ref); static != nil {
+		// ORAS calls this with the registry host. It sends the credential to
+		// that registry and to the token service the registry names.
+		authorizer.Credential = func(_ context.Context, host string) (auth.Credential, error) {
+			if ociHost(host) != static.origin.host {
+				return auth.EmptyCredential, ctx.Err()
+			}
+			return auth.Credential{Username: static.username, Password: static.password}, ctx.Err()
 		}
 	} else {
 		// Match Helm's credentials-file and Docker fallback while using the
@@ -392,7 +227,7 @@ func (c *HelmClient) newOperationRegistryClient(ctx context.Context, repoURL str
 			return credential(ctx, host)
 		}
 	}
-	client, err := c.newRegistryClient(credsFile, basicAuth, httpClient, registry.ClientOptAuthorizer(authorizer))
+	client, err := c.newRegistryClient(credsFile, httpClient, registry.ClientOptAuthorizer(authorizer))
 	if err != nil {
 		closeIdle()
 		return nil, nil, err
@@ -402,47 +237,6 @@ func (c *HelmClient) newOperationRegistryClient(ctx context.Context, repoURL str
 		return nil, nil, err
 	}
 	return client, closeIdle, nil
-}
-
-// newCredStore builds an oras-go credentials store from a Docker-style
-// credentials file, using the same store and key semantics as the
-// credentials-file registry client. Only the provided file is consulted (no
-// ~/.docker fallback and no native-store auto-detection): routing stays
-// deterministic and scoped to the credentials the user explicitly supplied, and
-// the store it resolves is a subset of what that registry client resolves, so a
-// host routed to the credentials-file client is guaranteed to resolve there.
-// credsStore/credHelpers declared in the file are still honored.
-func newCredStore(path string) (credentials.Store, error) {
-	// Fail fast on a missing/unreadable file: the store loader silently treats
-	// a missing file as empty, which would hide a misconfigured path.
-	if _, err := os.Stat(path); err != nil {
-		return nil, err
-	}
-	return credentials.NewStore(path, credentials.StoreOptions{})
-}
-
-// externalCredHelpers reports the credential store and the registry hosts that have
-// per-registry credential helpers declared in a Docker-style credentials file.
-// Credentials behind these can only be resolved by invoking the helper binary at runtime.
-func externalCredHelpers(path string) (credsStore string, credHelpers []string) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", nil
-	}
-
-	var cfg struct {
-		CredsStore  string            `json:"credsStore"`
-		CredHelpers map[string]string `json:"credHelpers"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return "", nil
-	}
-
-	for host := range cfg.CredHelpers {
-		credHelpers = append(credHelpers, host)
-	}
-	sort.Strings(credHelpers)
-	return cfg.CredsStore, credHelpers
 }
 
 // ociRegistryHost extracts the registry host from an OCI URL,
@@ -534,17 +328,6 @@ func (c *HelmClient) getRepo(ctx context.Context, name, url string) (chartRepo *
 	entry := &repo.Entry{
 		Name: "index",
 		URL:  url,
-	}
-
-	// Apply authentication options if configured
-	if c.options != nil {
-		entry.Username = c.options.username
-		entry.Password = c.options.password
-		entry.CertFile = c.options.certFile
-		entry.KeyFile = c.options.keyFile
-		entry.CAFile = c.options.caFile
-		entry.InsecureSkipTLSVerify = c.options.insecureSkipTLSVerify
-		entry.PassCredentialsAll = c.options.passCredentialsAll
 	}
 
 	limits := c.options

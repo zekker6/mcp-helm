@@ -53,7 +53,7 @@ func TestHTTPDownloadLimits(t *testing.T) {
 
 func TestOCIPullOversizedManifest(t *testing.T) {
 	host := startOCIRegistry(t, "user", "pass", buildMatrixChartTGZ(t))
-	client, err := NewClient(WithPlainHTTP(true), WithBasicAuth("user", "pass"))
+	client, err := NewClient(WithPlainHTTP(true), WithCredentialsFile(writeDockerConfig(t, host)))
 	if err != nil {
 		t.Fatal(err)
 	}

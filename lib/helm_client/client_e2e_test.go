@@ -2,6 +2,7 @@ package helm_client
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -274,6 +275,7 @@ func TestRepositoryAuthMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
 				repoURL    string
+				origin     string
 				chartName  string
 				clientOpts []ClientOption
 				httpRec    *httpRepoRecorder
@@ -285,16 +287,23 @@ func TestRepositoryAuthMatrix(t *testing.T) {
 					user, pass = matrixUser, matrixPass
 				}
 				host := startOCIRegistry(t, user, pass, tgz)
-				repoURL = "oci://" + host + "/charts/" + matrixChart
+				origin = "oci://" + host
+				repoURL = origin + "/charts/" + matrixChart
 				chartName = "" // chart name is extracted from the OCI URL
 				clientOpts = append(clientOpts, WithPlainHTTP(true))
 			} else {
 				url, rec := startHTTPChartRepo(t, tc.auth, tgz)
-				repoURL, httpRec = url, rec
+				repoURL, origin, httpRec = url, url, rec
 				chartName = matrixChart
 			}
-			if tc.auth {
-				clientOpts = append(clientOpts, WithBasicAuth(matrixUser, matrixPass))
+			if tc.auth && tc.oci {
+				credential := base64.StdEncoding.EncodeToString([]byte(matrixUser + ":" + matrixPass))
+				cfg := writeDockerConfigRaw(t, map[string]any{"auths": map[string]any{
+					strings.TrimPrefix(origin, "oci://"): map[string]string{"auth": credential},
+				}})
+				clientOpts = append(clientOpts, WithCredentialsFile(cfg))
+			} else if tc.auth {
+				clientOpts = append(clientOpts, WithRepositoryCredentials(RepositoryCredential{URL: repoURL, Username: matrixUser, Password: matrixPass}))
 			}
 
 			client, err := NewClient(clientOpts...)
@@ -338,89 +347,159 @@ func TestRepositoryAuthMatrix(t *testing.T) {
 	}
 }
 
-// TestCombinedCredentialsRouting exercises the combined auth mode end-to-end:
-// both static basic auth (-username/-password-file) and a Docker credentials
-// file (-registry-credentials) are configured at once. OCI requests must route
-// per host: a registry the credentials file resolves a credential for uses that
-// identity, and every other registry falls back to the static basic auth.
-//
-// Unlike TestOCIRegistryRouting (which only asserts which client object is
-// selected), this drives real authenticated pulls against two registries that
-// each accept ONLY their expected identity, so a mis-route fails the auth.
-func TestCombinedCredentialsRouting(t *testing.T) {
+// TestOCICredentialsStayOnListedRegistries checks that a registry listed in
+// the credentials file uses its own identity, and that a registry the file does
+// not list receives no credentials.
+func TestOCICredentialsStayOnListedRegistries(t *testing.T) {
 	tgz := buildMatrixChartTGZ(t)
+	// writeDockerConfig stores the fixed pair "user:pass".
+	coveredHost := startOCIRegistry(t, "user", "pass", tgz)
+	artifact := requireBasicAuth("user", "pass", buildOCIArtifact(t, "charts/"+matrixChart, matrixVersion, tgz))
+	var mu sync.Mutex
+	var unlistedAuth bool
+	unlisted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		unlistedAuth = unlistedAuth || r.Header.Get("Authorization") != ""
+		mu.Unlock()
+		artifact.ServeHTTP(w, r)
+	}))
+	t.Cleanup(unlisted.Close)
+	unlistedHost := strings.TrimPrefix(unlisted.URL, "http://")
 
-	// Identity stored in the Docker credentials file. writeDockerConfig encodes
-	// the fixed pair "user:pass", so the covered registry must accept exactly
-	// that and reject the basic-auth identity.
-	const credsFileUser, credsFilePass = "user", "pass"
-	// Static basic-auth identity, used as the fallback for hosts the
-	// credentials file does not resolve.
-	const fallbackUser, fallbackPass = "fallback-user", "fallback-pass"
+	client, err := NewClient(WithCredentialsFile(writeDockerConfig(t, coveredHost)), WithPlainHTTP(true))
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
 
-	// Registry the credentials file covers: accepts only the creds-file identity.
-	coveredHost := startOCIRegistry(t, credsFileUser, credsFilePass, tgz)
-	// Registry the credentials file does NOT list: reachable only via the
-	// basic-auth fallback, so it accepts only the basic-auth identity.
-	fallbackHost := startOCIRegistry(t, fallbackUser, fallbackPass, tgz)
+	repoURL := "oci://" + coveredHost + "/charts/" + matrixChart
+	values, err := client.GetChartValues(context.Background(), repoURL, "", matrixVersion)
+	if err != nil || !strings.Contains(values, matrixMarker) {
+		t.Fatalf("listed registry: values = %q, error = %v", values, err)
+	}
 
-	// Credentials file resolves a credential for the covered host only.
-	cfgPath := writeDockerConfig(t, coveredHost)
+	if _, err := client.ListChartVersions(context.Background(), "oci://"+unlistedHost+"/charts/"+matrixChart, ""); err == nil {
+		t.Error("unlisted registry accepted a request without credentials")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if unlistedAuth {
+		t.Error("unlisted registry received credentials")
+	}
+}
+
+// authRecorder reports whether any request reached next with an Authorization header.
+type authRecorder struct {
+	mu   sync.Mutex
+	seen bool
+	next http.Handler
+}
+
+func (a *authRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	a.seen = a.seen || r.Header.Get("Authorization") != ""
+	a.mu.Unlock()
+	a.next.ServeHTTP(w, r)
+}
+
+func (a *authRecorder) sawAuth() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.seen
+}
+
+func TestOCIRepositoryConfigCredentials(t *testing.T) {
+	tgz := buildMatrixChartTGZ(t)
+	listedHost := startOCIRegistry(t, "robot", "token", tgz)
+	otherPath := &authRecorder{next: requireBasicAuth("robot", "token", buildOCIArtifact(t, "charts/"+matrixChart, matrixVersion, tgz))}
+	otherServer := httptest.NewServer(otherPath)
+	t.Cleanup(otherServer.Close)
+	otherHost := strings.TrimPrefix(otherServer.URL, "http://")
 
 	client, err := NewClient(
-		WithBasicAuth(fallbackUser, fallbackPass),
-		WithCredentialsFile(cfgPath),
+		WithRepositoryCredentials(
+			RepositoryCredential{URL: "oci://" + listedHost + "/charts", Username: "robot", Password: "token"},
+			RepositoryCredential{URL: "oci://" + otherHost + "/other", Username: "robot", Password: "token"},
+		),
+		// The credentials file has a wrong identity for the listed host. The entry must win.
+		WithCredentialsFile(writeDockerConfig(t, listedHost)),
 		WithPlainHTTP(true),
 	)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
-	if client.registryClientCreds == nil {
-		t.Fatal("expected a dedicated credentials-file registry client when both auth methods are set")
+	values, err := client.GetChartValues(context.Background(), "oci://"+listedHost+"/charts/"+matrixChart, "", matrixVersion)
+	if err != nil || !strings.Contains(values, matrixMarker) {
+		t.Fatalf("listed repository: values = %q, error = %v", values, err)
 	}
+	if _, err := client.ListChartVersions(context.Background(), "oci://"+otherHost+"/charts/"+matrixChart, ""); err == nil {
+		t.Error("repository outside the entry path accepted a request without credentials")
+	}
+	if otherPath.sawAuth() {
+		t.Error("repository outside the entry path received credentials")
+	}
+}
 
-	// Covered host: must authenticate with the credentials-file identity.
-	// A mis-route to basic auth would send fallback-user/pass and get rejected.
-	t.Run("covered host uses credentials file", func(t *testing.T) {
-		repoURL := "oci://" + coveredHost + "/charts/" + matrixChart
+func TestOCITokenRealmOnAnotherHost(t *testing.T) {
+	tgz := buildMatrixChartTGZ(t)
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != "robot" || p != "token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"registry-token"}`))
+	}))
+	t.Cleanup(tokens.Close)
+	artifact := buildOCIArtifact(t, "charts/"+matrixChart, matrixVersion, tgz)
+	registryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer registry-token" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="`+tokens.URL+`/token",service="registry",scope="repository:charts/`+matrixChart+`:pull"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		artifact.ServeHTTP(w, r)
+	}))
+	t.Cleanup(registryServer.Close)
+	host := strings.TrimPrefix(registryServer.URL, "http://")
 
-		versions, err := client.ListChartVersions(context.Background(), repoURL, "")
-		if err != nil {
-			t.Fatalf("ListChartVersions() error = %v (credentials-file identity should have been used)", err)
-		}
-		if !slices.Contains(versions, matrixVersion) {
-			t.Fatalf("expected version %q in %v", matrixVersion, versions)
-		}
+	client, err := NewClient(WithRepositoryCredentials(RepositoryCredential{URL: "oci://" + host, Username: "robot", Password: "token"}), WithPlainHTTP(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, err := client.GetChartValues(context.Background(), "oci://"+host+"/charts/"+matrixChart, "", matrixVersion)
+	if err != nil || !strings.Contains(values, matrixMarker) {
+		t.Fatalf("values = %q, error = %v", values, err)
+	}
+}
 
-		values, err := client.GetChartValues(context.Background(), repoURL, "", matrixVersion)
-		if err != nil {
-			t.Fatalf("GetChartValues() error = %v", err)
+// TestOCIRedirectDropsAuthorization guards the ORAS behavior that static OCI
+// credentials rely on: Authorization is removed when a redirect leaves the origin.
+func TestOCIRedirectDropsAuthorization(t *testing.T) {
+	tgz := buildMatrixChartTGZ(t)
+	artifact := buildOCIArtifact(t, "charts/"+matrixChart, matrixVersion, tgz)
+	cdn := &authRecorder{next: artifact}
+	cdnServer := httptest.NewServer(cdn)
+	t.Cleanup(cdnServer.Close)
+	// Same hostname, other port: Go copies Authorization to this redirect target.
+	registryServer := httptest.NewServer(requireBasicAuth("robot", "token", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/blobs/") {
+			http.Redirect(w, r, cdnServer.URL+r.URL.Path, http.StatusTemporaryRedirect)
+			return
 		}
-		if !strings.Contains(values, matrixMarker) {
-			t.Errorf("expected chart values to contain %q, got: %q", matrixMarker, values)
-		}
-	})
+		artifact.ServeHTTP(w, r)
+	})))
+	t.Cleanup(registryServer.Close)
+	host := strings.TrimPrefix(registryServer.URL, "http://")
 
-	// Uncovered host: must fall back to the static basic-auth identity.
-	// A mis-route to the credentials-file client would send no credential and
-	// get rejected.
-	t.Run("uncovered host falls back to basic auth", func(t *testing.T) {
-		repoURL := "oci://" + fallbackHost + "/charts/" + matrixChart
-
-		versions, err := client.ListChartVersions(context.Background(), repoURL, "")
-		if err != nil {
-			t.Fatalf("ListChartVersions() error = %v (basic-auth fallback should have been used)", err)
-		}
-		if !slices.Contains(versions, matrixVersion) {
-			t.Fatalf("expected version %q in %v", matrixVersion, versions)
-		}
-
-		values, err := client.GetChartValues(context.Background(), repoURL, "", matrixVersion)
-		if err != nil {
-			t.Fatalf("GetChartValues() error = %v", err)
-		}
-		if !strings.Contains(values, matrixMarker) {
-			t.Errorf("expected chart values to contain %q, got: %q", matrixMarker, values)
-		}
-	})
+	client, err := NewClient(WithRepositoryCredentials(RepositoryCredential{URL: "oci://" + host, Username: "robot", Password: "token"}), WithPlainHTTP(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, err := client.GetChartValues(context.Background(), "oci://"+host+"/charts/"+matrixChart, "", matrixVersion)
+	if err != nil || !strings.Contains(values, matrixMarker) {
+		t.Fatalf("values = %q, error = %v", values, err)
+	}
+	if cdn.sawAuth() {
+		t.Error("redirect target on another origin received Authorization")
+	}
 }

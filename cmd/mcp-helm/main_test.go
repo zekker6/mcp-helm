@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"io"
 	"net"
 	"net/http"
@@ -32,68 +33,20 @@ import (
 	"github.com/zekker6/mcp-helm/lib/telemetry"
 )
 
-func TestValidateHelmAuthFlags(t *testing.T) {
-	tests := []struct {
-		name         string
-		username     string
-		passwordFile string
-		tlsCert      string
-		tlsKey       string
-		wantErr      string
-	}{
-		{
-			name: "no credentials",
-		},
-		{
-			name:         "username with password file",
-			username:     "user",
-			passwordFile: "/tmp/password",
-		},
-		{
-			name:    "tls cert with tls key",
-			tlsCert: "/tmp/cert.pem",
-			tlsKey:  "/tmp/key.pem",
-		},
-		{
-			name:     "username without password file",
-			username: "user",
-			wantErr:  "missing -password-file",
-		},
-		{
-			name:         "password file without username",
-			passwordFile: "/tmp/password",
-			wantErr:      "missing -username",
-		},
-		{
-			name:    "tls cert without tls key",
-			tlsCert: "/tmp/cert.pem",
-			wantErr: "missing -tls-key",
-		},
-		{
-			name:    "tls key without tls cert",
-			tlsKey:  "/tmp/key.pem",
-			wantErr: "missing -tls-cert",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateHelmAuthFlags(tt.username, tt.passwordFile, tt.tlsCert, tt.tlsKey)
-
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("expected no error, got %v", err)
-				}
-				return
-			}
-
-			if err == nil {
-				t.Fatalf("expected error containing %q, got nil", tt.wantErr)
-			}
-			if !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("expected error containing %q, got %q", tt.wantErr, err.Error())
-			}
-		})
+func TestRemovedCredentialFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"-username", "user"},
+		{"-password-file", "/run/secrets/password"},
+		{"-tls-cert", "/certs/client.crt"},
+		{"-tls-key", "/certs/client.key"},
+		{"-pass-credentials-all"},
+	} {
+		fs := flag.NewFlagSet("mcp-helm", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		registerRemovedCredentialFlags(fs)
+		if err := fs.Parse(args); err == nil || !strings.Contains(err.Error(), args[0]+" was removed") || !strings.Contains(err.Error(), "-repository-config") {
+			t.Errorf("%s: parse error = %v, want a pointer to -repository-config", args[0], err)
+		}
 	}
 }
 

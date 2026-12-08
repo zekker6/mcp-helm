@@ -11,13 +11,13 @@ import (
 
 func TestHTTPArchiveCredentialsStayOnRepositoryOrigin(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		redirect   bool
-		sameOrigin bool
-		crossHost  bool
-		repoTLS    bool
-		forwardAll bool
-		wantAuth   bool
+		name            string
+		redirect        bool
+		sameOrigin      bool
+		crossHost       bool
+		repoTLS         bool
+		archiveHasEntry bool
+		wantAuth        bool
 	}{
 		{name: "same origin archive", sameOrigin: true, wantAuth: true},
 		{name: "same origin HTTPS archive", sameOrigin: true, repoTLS: true, wantAuth: true},
@@ -28,9 +28,8 @@ func TestHTTPArchiveCredentialsStayOnRepositoryOrigin(t *testing.T) {
 		{name: "redirect cross port", redirect: true},
 		{name: "redirect cross host", redirect: true, crossHost: true},
 		{name: "HTTPS to HTTP redirect", redirect: true, repoTLS: true},
-		{name: "explicit cross port archive", forwardAll: true, wantAuth: true},
-		{name: "explicit cross port forwarding", redirect: true, forwardAll: true, wantAuth: true},
-		{name: "explicit HTTPS to HTTP forwarding", redirect: true, repoTLS: true, forwardAll: true, wantAuth: true},
+		{name: "cross port archive with its own entry", archiveHasEntry: true},
+		{name: "cross port redirect with its own entry", redirect: true, archiveHasEntry: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			archive := testChartArchive(t)
@@ -85,12 +84,12 @@ func TestHTTPArchiveCredentialsStayOnRepositoryOrigin(t *testing.T) {
 				target = repoURL
 			}
 
-			opts := []ClientOption{WithBasicAuth("user", "secret")}
+			opts := []ClientOption{WithRepositoryCredentials(RepositoryCredential{URL: repo.URL, Username: "user", Password: "secret"})}
 			if tc.repoTLS {
 				opts = append(opts, WithInsecureSkipTLSVerify(true))
 			}
-			if tc.forwardAll {
-				opts = append(opts, WithPassCredentialsAll(true))
+			if tc.archiveHasEntry {
+				opts = append(opts, WithRepositoryCredentials(RepositoryCredential{URL: remote.URL, Username: "user", Password: "secret"}))
 			}
 			client, err := NewClient(opts...)
 			if err != nil {
