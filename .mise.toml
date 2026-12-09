@@ -2,7 +2,7 @@
 act = "0.2.99"
 goreleaser = "2.20.5"
 task = "3.55.0"
-golangci-lint = "2.15.0"
+golangci-lint = "2.16.0"
 "aqua:air-verse/air" = "1.67.5"
 node = "26"
 "npm:@modelcontextprotocol/inspector" = { version = "2.18.0", trust_policy_excludes = [
