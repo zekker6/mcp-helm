@@ -1,6 +1,6 @@
 [tools]
 act = "0.2.99"
-goreleaser = "2.20.5"
+goreleaser = "2.20.6"
 task = "3.55.0"
 golangci-lint = "2.16.0"
 "aqua:air-verse/air" = "1.67.5"
