@@ -5,6 +5,6 @@ task = "3.55.0"
 golangci-lint = "2.16.0"
 "aqua:air-verse/air" = "1.67.5"
 node = "26"
-"npm:@modelcontextprotocol/inspector" = { version = "2.18.0", trust_policy_excludes = [
+"npm:@modelcontextprotocol/inspector" = { version = "2.19.0", trust_policy_excludes = [
   "pino@9.14.0",
 ] }
